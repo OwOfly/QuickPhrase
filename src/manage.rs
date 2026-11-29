@@ -30,6 +30,8 @@ const TITLE: PCWSTR = w!("QuickPhrase 短语管理");
 
 const ID_LEFT: i32 = 200;
 const ID_SEARCH: i32 = 201;
+const SEARCH_TIMER: usize = 0x51;
+const SEARCH_DEBOUNCE_MS: u32 = 200;
 const ID_LIST: i32 = 202;
 const ID_NEW: i32 = 203;
 const ID_DELETE: i32 = 204;
@@ -282,23 +284,21 @@ fn active_rows(
 ) -> Vec<PhraseRow> {
     storage::with_data(|data| {
         let (query_tags, text_query) = search::split_tag_query(query);
-        let mut wanted: Vec<String> = query_tags;
+        let mut wanted: Vec<String> = query_tags
+            .into_iter()
+            .map(|tag| tag.to_lowercase())
+            .collect();
         if let Some(tag) = tag {
             wanted.push(tag.to_lowercase());
         }
-        let category_names: Vec<(String, String)> = data
+        let category_names: std::collections::HashMap<&str, &str> = data
             .categories
             .iter()
-            .map(|category| (category.id.clone(), category.name.clone()))
+            .map(|category| (category.id.as_str(), category.name.as_str()))
             .collect();
         let name_of = |id: Option<&str>| -> String {
-            id.and_then(|id| {
-                category_names
-                    .iter()
-                    .find(|(value, _)| value == id)
-                    .map(|(_, name)| name.clone())
-            })
-            .unwrap_or_default()
+            id.and_then(|id| category_names.get(id).map(|name| (*name).to_string()))
+                .unwrap_or_default()
         };
 
         let pool: Vec<&Snippet> = data
@@ -310,10 +310,9 @@ fn active_rows(
                         Some(id) => snippet.category_id.as_deref() == Some(id),
                         None => true,
                     }
-                    && wanted.iter().all(|tag| {
-                        let tag = tag.to_lowercase();
-                        snippet.tags.iter().any(|item| item.to_lowercase() == tag)
-                    })
+                    && wanted
+                        .iter()
+                        .all(|tag| snippet.tags.iter().any(|item| item.to_lowercase() == *tag))
             })
             .collect();
 
@@ -708,6 +707,9 @@ fn open_combo_picker(manage: &mut Manage, id: i32) {
 }
 
 fn reload_list(manage: &mut Manage) {
+    unsafe {
+        let _ = KillTimer(Some(manage.hwnd), SEARCH_TIMER);
+    }
     let query = wide_text(manage.search);
     let (category, recycle) = match &manage.view {
         View::All => (None, false),
@@ -721,13 +723,9 @@ fn reload_list(manage: &mut Manage) {
         manage.tag_filter_value.as_deref(),
     );
     unsafe {
-        let _ = SendMessageW(manage.list, LB_RESETCONTENT, 0, 0);
-    }
-    for row in &rows {
-        let wide = platform::wide(&row.title);
-        unsafe {
-            let _ = SendMessageW(manage.list, LB_ADDSTRING, 0, wide.as_ptr() as isize);
-        }
+        // LBS_NODATA: the list stores only a count; rows are drawn from
+        // phrase_rows by index. Avoids N string inserts per rebuild.
+        let _ = SendMessageW(manage.list, LB_SETCOUNT, rows.len(), 0);
     }
     manage.phrase_rows = rows;
 
@@ -2745,7 +2743,7 @@ fn create(owner: HWND) -> Option<Manage> {
                 (LBS_NOTIFY
                     | LBS_NOINTEGRALHEIGHT
                     | LBS_OWNERDRAWFIXED
-                    | LBS_HASSTRINGS
+                    | LBS_NODATA
                     | LBS_EXTENDEDSEL) as u32,
             ),
         hwnd,
@@ -3584,7 +3582,11 @@ unsafe extern "system" fn window_proc(
                                 manage.batch_ids.clear();
                                 load_editor(manage, None);
                             }
-                            reload_list(manage);
+                            // Debounce: a 10k-row list rebuild costs hundreds of
+                            // ms, so filter once the typing pauses instead of on
+                            // every keystroke.
+                            let _ =
+                                SetTimer(Some(manage.hwnd), SEARCH_TIMER, SEARCH_DEBOUNCE_MS, None);
                         }
                     }
                     ID_LEFT if notification == LBN_SELCHANGE => {
@@ -3814,6 +3816,17 @@ unsafe extern "system" fn window_proc(
                     ID_CATEGORY if notification == CBN_SELCHANGE => apply_category(manage),
                     ID_TAG_FILTER if notification == CBN_SELCHANGE => apply_tag_filter(manage),
                     _ => {}
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == SEARCH_TIMER => {
+            let _ = KillTimer(Some(hwnd), SEARCH_TIMER);
+            MANAGE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(manage) = guard.as_mut() {
+                        reload_list(manage);
+                    }
                 }
             });
             LRESULT(0)
