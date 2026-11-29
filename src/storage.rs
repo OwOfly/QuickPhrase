@@ -339,7 +339,7 @@ pub fn flush_usage() {
 enum FlushEvent {
     Path(PathBuf),
     Delete(PathBuf),
-    Flush(mpsc::Sender<()>),
+    Flush(mpsc::Sender<usize>),
 }
 
 /// Background `FlushFileBuffers` queue.
@@ -364,7 +364,7 @@ fn run_flush_worker(rx: mpsc::Receiver<FlushEvent>) {
         }
         let mut paths: HashSet<PathBuf> = HashSet::new();
         let mut deletes: HashSet<PathBuf> = HashSet::new();
-        let mut waiters: Vec<mpsc::Sender<()>> = Vec::new();
+        let mut waiters: Vec<mpsc::Sender<usize>> = Vec::new();
         for event in batch {
             match event {
                 FlushEvent::Path(path) => {
@@ -376,6 +376,21 @@ fn run_flush_worker(rx: mpsc::Receiver<FlushEvent>) {
                 FlushEvent::Flush(done) => waiters.push(done),
             }
         }
+        // Flush before deleting: a path can be both queued for its durability
+        // barrier and pruned in the same burst (flush(B) from save N, delete(B)
+        // from the rotation six saves later). Deleting first would swallow the
+        // barrier; the cost of the reversed order is one flush for a file that
+        // is about to disappear.
+        let mut failures = 0usize;
+        for path in paths {
+            if let Err(err) = sync_file(&path) {
+                if !path.exists() {
+                    continue;
+                }
+                failures += 1;
+                logging::warn(&format!("storage: flush {} failed: {err}", path.display()));
+            }
+        }
         for path in deletes {
             if let Err(err) = fs::remove_file(&path) {
                 if path.exists() {
@@ -383,16 +398,8 @@ fn run_flush_worker(rx: mpsc::Receiver<FlushEvent>) {
                 }
             }
         }
-        for path in paths {
-            if let Err(err) = sync_file(&path) {
-                if !path.exists() {
-                    continue;
-                }
-                logging::warn(&format!("storage: flush {} failed: {err}", path.display()));
-            }
-        }
         for done in waiters {
-            let _ = done.send(());
+            let _ = done.send(failures);
         }
     }
 }
@@ -411,14 +418,30 @@ fn flush_sender() -> &'static mpsc::Sender<FlushEvent> {
 }
 
 fn schedule_flush(path: PathBuf) {
-    if let Err(err) = flush_sender().send(FlushEvent::Path(path)) {
-        logging::warn(&format!("flush enqueue failed: {err}"));
+    if let Err(err) = flush_sender().send(FlushEvent::Path(path.clone())) {
+        // Worker unavailable (spawn failure): keep the durability barrier
+        // instead of silently dropping it. Rare path, not the hot path.
+        logging::warn(&format!("flush enqueue failed: {err}; syncing inline"));
+        if let Err(err) = sync_file(&path) {
+            logging::warn(&format!(
+                "storage: inline flush {} failed: {err}",
+                path.display()
+            ));
+        }
     }
 }
 
 fn schedule_delete(path: PathBuf) {
-    if let Err(err) = flush_sender().send(FlushEvent::Delete(path)) {
-        logging::warn(&format!("delete enqueue failed: {err}"));
+    if let Err(err) = flush_sender().send(FlushEvent::Delete(path.clone())) {
+        logging::warn(&format!("delete enqueue failed: {err}; deleting inline"));
+        if let Err(err) = fs::remove_file(&path) {
+            if path.exists() {
+                logging::warn(&format!(
+                    "storage: inline delete {} failed: {err}",
+                    path.display()
+                ));
+            }
+        }
     }
 }
 
@@ -427,10 +450,14 @@ pub fn flush_disk() {
     let Some(tx) = FLUSH_TX.get() else {
         return;
     };
-    let (done_tx, done_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel::<usize>();
     if tx.send(FlushEvent::Flush(done_tx)).is_ok() {
-        if done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
-            logging::warn("disk flush timed out; recent writes may not be durable yet");
+        match done_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(0) => {}
+            Ok(failures) => logging::warn(&format!(
+                "disk flush finished with {failures} failure(s); recent writes may not be durable"
+            )),
+            Err(_) => logging::warn("disk flush timed out; recent writes may not be durable yet"),
         }
     } else {
         logging::warn("disk flush failed: worker channel closed");
@@ -2267,23 +2294,23 @@ fn backup_file(dir: &Path, name: &str) -> Result<(), String> {
     fs::create_dir_all(&directory).map_err(|err| err.to_string())?;
     let stem = name.trim_end_matches(".json");
     let target = directory.join(format!("{stem}-{}-{:04}.json", now_stamp(), backup_seq()));
-    // The live file is already durable, so a hard link snapshots it for free.
-    // Replacing `data.json` later keeps this inode alive without a byte copy
-    // or a second flush; slow disks pay hundreds of milliseconds per flush.
+    // The linked inode is the previous live file. Its own durability barrier may
+    // still be queued, and after the replace this path is the only name for it,
+    // so queue the backup path as well: the snapshot must become durable on its
+    // own, independent of the current data.json generation.
     if fs::hard_link(&source, &target).is_ok() {
+        schedule_flush(target.clone());
         return Ok(());
     }
     let temp = directory.join(format!("{stem}.tmp"));
     fs::copy(&source, &temp).map_err(|err| err.to_string())?;
-    if let Err(err) = sync_file(&temp) {
-        let _ = fs::remove_file(&temp);
-        return Err(err);
-    }
     if let Err(err) = move_file(&temp, &target, true) {
         let _ = fs::remove_file(&temp);
         return Err(err);
     }
-    sync_file(&target)?;
+    // The byte copy is synchronous but cheap; the flush belongs to the worker so
+    // volumes without hard-link support keep the same non-blocking save path.
+    schedule_flush(target.clone());
     Ok(())
 }
 
@@ -3823,6 +3850,7 @@ mod tests {
         for _ in 0..6 {
             store.save_data().unwrap();
         }
+        flush_disk();
         fs::write(dir.join(DATA_FILE), b"broken").unwrap();
 
         let recovered = Store::load_from(&dir);
