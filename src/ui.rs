@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -13,9 +13,10 @@ use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, FillRect, GetDC, GetTextMetricsW, InvalidateRect,
-    ReleaseDC, SelectObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TEXTMETRICW,
+    CreateFontW, CreateSolidBrush, DeleteObject, FillRect, GetDC, GetMonitorInfoW, GetTextMetricsW,
+    InvalidateRect, MonitorFromPoint, ReleaseDC, SelectObject, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, HDC, HFONT, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TEXTMETRICW,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
@@ -28,13 +29,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GetClientRect, GetParent, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, LoadIconW, LoadImageW, SendMessageW, SetWindowLongPtrW,
-    CB_GETCOUNT, CB_GETLBTEXT, GWLP_WNDPROC, HICON, ICON_BIG, ICON_SMALL, IDI_APPLICATION,
-    IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-    WM_CAPTURECHANGED, WM_CHAR, WM_ENABLE, WM_ERASEBKGND, WM_GETFONT, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_SETFOCUS, WM_SETICON, WM_SIZE, WM_VSCROLL,
+    CallWindowProcW, DefWindowProcW, GetClientRect, GetCursorPos, GetParent, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, LoadIconW,
+    LoadImageW, SendMessageW, SetWindowLongPtrW, SetWindowPos, CB_GETCOUNT, CB_GETLBTEXT,
+    GWLP_WNDPROC, HICON, ICON_BIG, ICON_SMALL, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
+    LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, WM_CAPTURECHANGED, WM_CHAR, WM_ENABLE, WM_ERASEBKGND, WM_GETFONT, WM_KEYDOWN,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_SETFOCUS, WM_SETICON, WM_SIZE,
+    WM_VSCROLL,
 };
 
 use crate::d2d::{self, scaled, AlignH, AlignV, Icon, TextStyle};
@@ -826,6 +829,58 @@ pub fn cue_banner(hwnd: HWND, text: &str) {
 /// colour, crisp window border, and optional Mica backdrop (ignored on Win10).
 pub fn apply_window_style(hwnd: HWND) {
     apply_window_style_for(hwnd, crate::theme::current(), true);
+}
+
+/// Place a hidden window next to the cursor, inside the monitor work area.
+pub fn place_near_cursor(hwnd: HWND, gap: i32) {
+    unsafe {
+        // A minimized window's GetWindowRect is the minimized icon rect, not
+        // its restored size. Callers place again after SW_RESTORE.
+        if IsIconic(hwnd).as_bool() {
+            return;
+        }
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_err() {
+            return;
+        }
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return;
+        }
+        let work = info.rcWork;
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        let dpi = GetDpiForWindow(hwnd);
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        let gap = scaled(gap, dpi);
+        let mut x = cursor.x + gap;
+        let mut y = cursor.y + gap;
+        if x + width > work.right {
+            x = cursor.x - width - gap;
+        }
+        if y + height > work.bottom {
+            y = cursor.y - height - gap;
+        }
+        x = x.clamp(work.left, (work.right - width).max(work.left));
+        y = y.clamp(work.top, (work.bottom - height).max(work.top));
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 pub fn apply_popup_style(hwnd: HWND, palette: Palette) {
