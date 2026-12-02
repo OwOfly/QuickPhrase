@@ -1695,6 +1695,97 @@ impl Store {
             .max()
             .unwrap_or(0)
     }
+
+    /// Canonical manual order used by the management list and by reordering:
+    /// pinned group first, then `sort_order`, then id. Both sides must use the
+    /// same comparator or a drop can be allowed on screen but rejected on save.
+    pub fn manual_order_cmp(a: &Snippet, b: &Snippet) -> std::cmp::Ordering {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| a.sort_order.cmp(&b.sort_order))
+            .then_with(|| a.id.cmp(&b.id))
+    }
+
+    /// Move `id` immediately before `anchor` in the manual order, or to the end
+    /// of its group when `anchor` is `None`. Pinned and regular rows are two
+    /// independent groups; a cross-group anchor is rejected. The group is
+    /// renumbered to 0..n so the relative order stays stable and remains the
+    /// tiebreak used by the management list.
+    pub fn move_snippet_before(&mut self, id: &str, anchor: Option<&str>) -> Result<(), String> {
+        if self.read_only {
+            return Err("read_only".to_string());
+        }
+        let pinned = self
+            .data
+            .snippets
+            .iter()
+            .find(|snippet| snippet.id == id)
+            .map(|snippet| snippet.pinned)
+            .ok_or_else(|| "snippet_missing".to_string())?;
+        let mut group: Vec<usize> = (0..self.data.snippets.len())
+            .filter(|&index| self.data.snippets[index].pinned == pinned)
+            .collect();
+        group.sort_by(|&a, &b| {
+            Self::manual_order_cmp(&self.data.snippets[a], &self.data.snippets[b])
+        });
+        let source = group
+            .iter()
+            .position(|&index| self.data.snippets[index].id == id)
+            .ok_or_else(|| "snippet_missing".to_string())?;
+        match anchor {
+            Some(anchor) if anchor == id => return Ok(()),
+            Some(anchor) => {
+                let anchor_index = self
+                    .data
+                    .snippets
+                    .iter()
+                    .position(|snippet| snippet.id == anchor)
+                    .ok_or_else(|| "snippet_missing".to_string())?;
+                let anchor_pinned = self.data.snippets[anchor_index].pinned;
+                if anchor_pinned != pinned {
+                    return Err("pinned_mismatch".to_string());
+                }
+                let anchor_pos = group
+                    .iter()
+                    .position(|&index| index == anchor_index)
+                    .ok_or_else(|| "snippet_missing".to_string())?;
+                // Removing the source first shifts anchors that sit after it.
+                let target = if anchor_pos > source {
+                    anchor_pos - 1
+                } else {
+                    anchor_pos
+                };
+                if target == source {
+                    return Ok(());
+                }
+                let item = group.remove(source);
+                group.insert(target, item);
+            }
+            None => {
+                if source + 1 == group.len() {
+                    return Ok(());
+                }
+                let item = group.remove(source);
+                group.push(item);
+            }
+        }
+        let previous: Vec<(usize, i32)> = group
+            .iter()
+            .map(|&index| (index, self.data.snippets[index].sort_order))
+            .collect();
+        for (order, &index) in group.iter().enumerate() {
+            self.data.snippets[index].sort_order = order as i32;
+        }
+        match self.save_data() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                for (index, order) in previous {
+                    self.data.snippets[index].sort_order = order;
+                }
+                Err(err)
+            }
+        }
+    }
 }
 
 impl Store {
@@ -3558,6 +3649,54 @@ mod tests {
     }
 
     #[test]
+    fn move_snippet_before_moves_within_group_and_rejects_cross_group() {
+        let dir = temp_dir("reorder");
+        let mut store = Store::load_from(&dir);
+        let a = store
+            .add_snippet_full("AAA", "aaa", None, false, &[], None)
+            .unwrap();
+        let b = store
+            .add_snippet_full("BBB", "bbb", None, false, &[], None)
+            .unwrap();
+        let c = store
+            .add_snippet_full("CCC", "ccc", None, false, &[], None)
+            .unwrap();
+        let our_titles = |store: &Store| {
+            let mut snippets: Vec<_> = store
+                .data()
+                .snippets
+                .iter()
+                .filter(|snippet| snippet.id == a || snippet.id == b || snippet.id == c)
+                .collect();
+            snippets.sort_by(|x, y| {
+                x.sort_order
+                    .cmp(&y.sort_order)
+                    .then_with(|| x.id.cmp(&y.id))
+            });
+            snippets
+                .iter()
+                .map(|snippet| snippet.title.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(our_titles(&store), vec!["AAA", "BBB", "CCC"]);
+        store.move_snippet_before(&c, Some(&a)).unwrap();
+        assert_eq!(our_titles(&store), vec!["CCC", "AAA", "BBB"]);
+        store.move_snippet_before(&a, None).unwrap();
+        assert_eq!(our_titles(&store), vec!["CCC", "BBB", "AAA"]);
+        // Already immediately before the anchor: no renumbering, no error.
+        store.move_snippet_before(&b, Some(&a)).unwrap();
+        assert_eq!(our_titles(&store), vec!["CCC", "BBB", "AAA"]);
+        store
+            .update_snippet_full(&a, "AAA", "aaa", None, true, &[], None)
+            .unwrap();
+        assert_eq!(
+            store.move_snippet_before(&a, Some(&c)),
+            Err("pinned_mismatch".to_string())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn snippet_crud_roundtrip() {
         let dir = temp_dir("crud");
         let mut store = Store::load_from(&dir);
@@ -3794,12 +3933,12 @@ mod tests {
         check(&store, &id);
 
         store
-            .add_tags(&[id.clone()], &["标签".to_string()])
+            .add_tags(std::slice::from_ref(&id), &["标签".to_string()])
             .unwrap();
         check(&store, &id);
 
         store
-            .remove_tags(&[id.clone()], &["标签".to_string()])
+            .remove_tags(std::slice::from_ref(&id), &["标签".to_string()])
             .unwrap();
         check(&store, &id);
 

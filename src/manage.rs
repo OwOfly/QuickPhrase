@@ -1,13 +1,13 @@
 //! QuickPhrase 2.0 three-pane management window (Direct2D + DirectWrite).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SetBkColor, SetBkMode,
-    SetTextColor, HBRUSH, HDC, HFONT, HGDIOBJ, OPAQUE, PAINTSTRUCT,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, ScreenToClient,
+    SetBkColor, SetBkMode, SetTextColor, HBRUSH, HDC, HFONT, HGDIOBJ, OPAQUE, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -15,7 +15,8 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    EnableWindow, GetFocus, GetKeyState, ReleaseCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -272,7 +273,86 @@ fn error_text(code: &str) -> &'static str {
         "hotkey_panel_conflict" => "与全局唤起快捷键冲突",
         "read_only" => "存储为只读，无法保存",
         "snippet_missing" => "短语不存在",
+        "pinned_mismatch" => "置顶与普通短语不能混排",
         _ => "操作失败",
+    }
+}
+
+fn grouped_bounds(len: usize, index: usize, pinned_at: impl Fn(usize) -> bool) -> (usize, usize) {
+    let pinned = pinned_at(index);
+    let mut start = index;
+    while start > 0 && pinned_at(start - 1) == pinned {
+        start -= 1;
+    }
+    let mut end = index;
+    while end + 1 < len && pinned_at(end + 1) == pinned {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn row_group_bounds(rows: &[PhraseRow], index: usize) -> (usize, usize) {
+    grouped_bounds(rows.len(), index, |position| rows[position].pinned)
+}
+
+/// Where Ctrl+Up/Down should insert the selected row, or `None` at the group
+/// edge. Up means "before the previous row"; down means "before the row after
+/// the next one", which becomes the group end at the last step.
+fn keyboard_boundary(index: usize, up: bool, start: usize, end: usize) -> Option<usize> {
+    if up {
+        (index > start).then(|| index - 1)
+    } else {
+        (index < end).then(|| (index + 2).min(end + 1))
+    }
+}
+
+/// Resolve a visible insertion boundary to a stable source/anchor pair.
+/// `boundary == end + 1` is the end of the pinned group, not the first row of
+/// the next group, so it must map to `anchor = None`.
+fn reorder_target(
+    rows: &[PhraseRow],
+    source: usize,
+    boundary: usize,
+) -> Option<(String, Option<String>)> {
+    let row = rows.get(source)?;
+    let (start, end) = row_group_bounds(rows, source);
+    let boundary = boundary.clamp(start, end + 1);
+    if boundary == source || boundary == source + 1 {
+        return None;
+    }
+    let anchor = if boundary == end + 1 {
+        None
+    } else {
+        rows.get(boundary).map(|row| row.id.clone())
+    };
+    Some((row.id.clone(), anchor))
+}
+
+/// Apply one drop/keyboard move from the visible list indices. Boundaries are
+/// clamped inside the source row's pinned group, then resolved to a stable id
+/// so filtering or the reload cannot shift the anchor.
+fn reorder_rows(manage: &mut Manage, source: usize, boundary: usize) {
+    if matches!(manage.view, View::Recycle) {
+        return;
+    }
+    // A stale queued message must not reorder relevance-ranked search results.
+    if !search::split_tag_query(&wide_text(manage.search))
+        .1
+        .trim()
+        .is_empty()
+    {
+        return;
+    }
+    let Some((id, anchor)) = reorder_target(&manage.phrase_rows, source, boundary) else {
+        return;
+    };
+    match storage::with_store(|store| store.move_snippet_before(&id, anchor.as_deref())) {
+        Some(Ok(())) => {
+            reload_list(manage);
+            status_message(manage, "已调整短语顺序");
+        }
+        Some(Err(code)) => status_message(manage, error_text(&code)),
+        None => status_message(manage, "存储未初始化"),
     }
 }
 
@@ -330,18 +410,24 @@ fn active_rows(
                 sort_order: snippet.sort_order,
             })
             .collect();
+        let make_row = |snippet: &Snippet| PhraseRow {
+            id: snippet.id.clone(),
+            title: snippet.title.clone(),
+            preview: preview_text(&snippet.content),
+            category: name_of(snippet.category_id.as_deref()),
+            pinned: snippet.pinned,
+        };
+        // Empty text search is the management view's manual order: pinned
+        // group first, then the user's sort_order. The shared panel ranking is
+        // recency-first, which would make dragging change nothing on screen.
+        if text_query.trim().is_empty() && !recycle {
+            let mut manual = pool.clone();
+            manual.sort_by(|a, b| storage::Store::manual_order_cmp(a, b));
+            return manual.into_iter().map(make_row).collect();
+        }
         search::rank_indices(&docs, text_query, usize::MAX)
             .into_iter()
-            .map(|index| {
-                let snippet = pool[index];
-                PhraseRow {
-                    id: snippet.id.clone(),
-                    title: snippet.title.clone(),
-                    preview: preview_text(&snippet.content),
-                    category: name_of(snippet.category_id.as_deref()),
-                    pinned: snippet.pinned,
-                }
-            })
+            .map(|index| make_row(pool[index]))
             .collect()
     })
     .unwrap_or_default()
@@ -709,6 +795,9 @@ fn open_combo_picker(manage: &mut Manage, id: i32) {
 fn reload_list(manage: &mut Manage) {
     unsafe {
         let _ = KillTimer(Some(manage.hwnd), SEARCH_TIMER);
+        // A rebuild can change what every visible index means. Cancel an
+        // in-flight drag first so a late drop cannot reorder the new rows.
+        cancel_active_drag(manage.list);
     }
     let query = wide_text(manage.search);
     let (category, recycle) = match &manage.view {
@@ -722,6 +811,12 @@ fn reload_list(manage: &mut Manage) {
         recycle,
         manage.tag_filter_value.as_deref(),
     );
+    // Drag reorder only makes sense where the list shows the manual order:
+    // no text ranking, not the recycle bin. Also publish the pinning layout so
+    // a drop cannot cross the pinned/regular divider.
+    let reorder_enabled =
+        !recycle && search::split_tag_query(&query).1.trim().is_empty() && rows.len() > 1;
+    set_list_reorder_state(rows.iter().map(|row| row.pinned).collect(), reorder_enabled);
     unsafe {
         // LBS_NODATA: the list stores only a count; rows are drawn from
         // phrase_rows by index. Avoids N string inserts per rebuild.
@@ -1480,6 +1575,22 @@ fn draw_phrase_row(manage: &Manage, draw: &DRAWITEMSTRUCT) {
                 rect.bottom as f32 - 0.5,
                 palette.divider,
                 1.0,
+            );
+        }
+
+        if let Some(before) = drag_line_for(draw.itemID as usize) {
+            let y = if before {
+                rect.top as f32 + 0.5
+            } else {
+                rect.bottom as f32 - 1.5
+            };
+            c.line(
+                (card.left + scaled(8, dpi)) as f32,
+                y,
+                (card.right - scaled(8, dpi)) as f32,
+                y,
+                palette.primary,
+                2.0,
             );
         }
 
@@ -3000,6 +3111,9 @@ fn create(owner: HWND) -> Option<Manage> {
         crate::dropmenu::attach_combo(category, ID_CATEGORY);
     }
 
+    unsafe {
+        attach_list_drag(list, hwnd);
+    }
     reload_left(&mut manage);
     reload_categories(&mut manage);
     reload_tag_filter(&mut manage);
@@ -3013,6 +3127,559 @@ fn create(owner: HWND) -> Option<Manage> {
     relayout(&mut manage);
     manage.loading = false;
     Some(manage)
+}
+
+const WM_APP_REORDER: u32 = WM_APP + 0x81;
+const DRAG_SCROLL_TIMER: usize = 0x52;
+const DRAG_SCROLL_MS: u32 = 60;
+const NO_BOUNDARY: usize = usize::MAX;
+/// `MK_LBUTTON` from winuser.h; not exposed by the windows crate features used here.
+const MK_LBUTTON_MASK: usize = 0x0001;
+
+struct ListDragState {
+    old_proc: isize,
+    parent: HWND,
+    pressed: bool,
+    dragging: bool,
+    source: usize,
+    start: POINT,
+    boundary: usize,
+    group_start: usize,
+    group_end: usize,
+}
+
+thread_local! {
+    static LIST_DRAG: RefCell<Option<ListDragState>> = const { RefCell::new(None) };
+    static LIST_ROWS_PINNED: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+    static LIST_REORDER_ENABLED: Cell<bool> = const { Cell::new(false) };
+    /// One keyboard move may be in flight; auto-repeat must not queue a second
+    /// message against the same pre-reload indices.
+    static LIST_MOVE_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Called by `reload_list`: the list proc needs the visible pinning layout to
+/// keep drops inside one group, and whether reordering makes sense at all
+/// (search re-ranks by relevance and the recycle bin has no manual order).
+fn set_list_reorder_state(pinned: Vec<bool>, enabled: bool) {
+    LIST_ROWS_PINNED.with(|rows| *rows.borrow_mut() = pinned);
+    LIST_REORDER_ENABLED.with(|flag| flag.set(enabled));
+}
+
+fn list_reorder_enabled() -> bool {
+    LIST_REORDER_ENABLED.with(Cell::get)
+}
+
+fn begin_keyboard_move() -> bool {
+    LIST_MOVE_PENDING.with(|pending| {
+        if pending.get() {
+            false
+        } else {
+            pending.set(true);
+            true
+        }
+    })
+}
+
+fn end_keyboard_move() {
+    LIST_MOVE_PENDING.with(|pending| pending.set(false));
+}
+
+/// Boundaries of the contiguous pinned/unpinned run that contains `index`.
+fn list_group_bounds(index: usize) -> Option<(usize, usize)> {
+    LIST_ROWS_PINNED.with(|rows| {
+        let rows = rows.borrow();
+        if index >= rows.len() {
+            return None;
+        }
+        Some(grouped_bounds(rows.len(), index, |position| rows[position]))
+    })
+}
+
+/// Insertion line for the row at `index`: `Some(true)` above it, `Some(false)`
+/// below the last row. Read by the owner-draw painter.
+fn drag_line_for(index: usize) -> Option<bool> {
+    let count = LIST_ROWS_PINNED.with(|rows| rows.borrow().len());
+    LIST_DRAG.with(|slot| {
+        let borrow = slot.borrow();
+        let state = borrow.as_ref()?;
+        if !state.dragging {
+            return None;
+        }
+        if state.boundary == index {
+            return Some(true);
+        }
+        if state.boundary == count && index + 1 == count {
+            return Some(false);
+        }
+        None
+    })
+}
+
+unsafe fn call_list_proc(
+    old: isize,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+        std::mem::transmute(old);
+    proc(hwnd, msg, wparam, lparam)
+}
+
+/// True when `x` is in the overlay scrollbar lane that the smooth-listbox
+/// subclass owns. Clicking there must scroll, not start a row drag.
+unsafe fn list_over_scrollbar(list: HWND, x: i32) -> bool {
+    if !ui::listbox_scrollable(list) {
+        return false;
+    }
+    let mut client = RECT::default();
+    if GetClientRect(list, &mut client).is_err() {
+        return false;
+    }
+    let dpi = GetDpiForWindow(list);
+    x >= (client.right - scaled(13, dpi)).max(client.left)
+}
+
+/// The only selected row, or `None` for zero/multiple selection. In an
+/// `LBS_EXTENDEDSEL` list the caret can be on an unselected row, so the caret
+/// is not a safe source for keyboard moves.
+unsafe fn single_selected_index(list: HWND) -> Option<usize> {
+    if SendMessageW(list, LB_GETSELCOUNT, 0, 0).0 != 1 {
+        return None;
+    }
+    let mut index = 0i32;
+    let count = SendMessageW(list, LB_GETSELITEMS, 1, &mut index as *mut i32 as isize).0;
+    if count == 1 && index >= 0 {
+        Some(index as usize)
+    } else {
+        None
+    }
+}
+
+/// Row under a client point. Owner-draw fixed rows have a uniform height, so
+/// this is more reliable than `LB_ITEMFROMPOINT` on an `LBS_NODATA` list.
+unsafe fn drag_item_at(list: HWND, x: i32, y: i32) -> Option<usize> {
+    let count = SendMessageW(list, LB_GETCOUNT, 0, 0).0 as usize;
+    if count == 0 {
+        return None;
+    }
+    let mut client = RECT::default();
+    if GetClientRect(list, &mut client).is_err() {
+        return None;
+    }
+    if x < client.left || x >= client.right || y < client.top || y >= client.bottom {
+        return None;
+    }
+    let row = SendMessageW(list, LB_GETITEMHEIGHT, 0, 0).0 as i32;
+    if row <= 0 {
+        return None;
+    }
+    let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0).0 as i32;
+    let index = top + (y - client.top) / row;
+    if index < 0 || index as usize >= count {
+        None
+    } else {
+        Some(index as usize)
+    }
+}
+
+/// Insertion boundary under `y`, clamped to the source group so a drop can
+/// never cross the pinned/regular divider.
+unsafe fn drag_boundary(list: HWND, y: i32, group: (usize, usize)) -> Option<usize> {
+    let count = SendMessageW(list, LB_GETCOUNT, 0, 0).0 as usize;
+    if count == 0 {
+        return None;
+    }
+    let row = SendMessageW(list, LB_GETITEMHEIGHT, 0, 0).0 as i32;
+    if row <= 0 {
+        return None;
+    }
+    let mut client = RECT::default();
+    if GetClientRect(list, &mut client).is_err() {
+        return None;
+    }
+    let clamped = y.clamp(client.top, (client.bottom - 1).max(client.top));
+    let offset = clamped - client.top;
+    let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0).0 as i32;
+    let raw = top + offset / row;
+    let boundary = if raw >= count as i32 {
+        count
+    } else {
+        let index = raw.max(0) as usize;
+        if offset % row < row / 2 {
+            index
+        } else {
+            index + 1
+        }
+    };
+    Some(boundary.clamp(group.0, group.1 + 1))
+}
+
+/// Repaint the row that owns an insertion boundary, so moving the line does
+/// not leave a stale stripe behind.
+unsafe fn invalidate_list_boundary(list: HWND, boundary: usize) {
+    let count = SendMessageW(list, LB_GETCOUNT, 0, 0).0 as usize;
+    if count == 0 {
+        return;
+    }
+    let index = if boundary >= count {
+        count - 1
+    } else {
+        boundary
+    };
+    let mut rect = RECT::default();
+    if SendMessageW(list, LB_GETITEMRECT, index, &mut rect as *mut RECT as isize).0 != 0 {
+        let _ = InvalidateRect(Some(list), Some(&rect), false);
+    }
+}
+
+unsafe fn update_drag_boundary(list: HWND, y: i32) {
+    let current = LIST_DRAG.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|state| (state.boundary, (state.group_start, state.group_end)))
+    });
+    let Some((old, group)) = current else {
+        return;
+    };
+    let Some(boundary) = drag_boundary(list, y, group) else {
+        return;
+    };
+    if boundary == old {
+        return;
+    }
+    LIST_DRAG.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.boundary = boundary;
+        }
+    });
+    if old != NO_BOUNDARY {
+        invalidate_list_boundary(list, old);
+    }
+    invalidate_list_boundary(list, boundary);
+}
+
+unsafe fn update_drag_from_cursor(list: HWND) {
+    let mut cursor = POINT::default();
+    if GetCursorPos(&mut cursor).is_err() {
+        return;
+    }
+    let _ = ScreenToClient(list, &mut cursor);
+    update_drag_boundary(list, cursor.y);
+}
+
+/// Scroll one row when the pointer sits in the top or bottom edge band while
+/// dragging, so long lists can be reordered without releasing the mouse.
+unsafe fn drag_autoscroll(list: HWND) {
+    let mut cursor = POINT::default();
+    if GetCursorPos(&mut cursor).is_err() {
+        return;
+    }
+    let _ = ScreenToClient(list, &mut cursor);
+    let mut client = RECT::default();
+    if GetClientRect(list, &mut client).is_err() {
+        return;
+    }
+    let row = SendMessageW(list, LB_GETITEMHEIGHT, 0, 0).0 as i32;
+    let edge = (row / 2).max(12);
+    if cursor.y >= edge && cursor.y <= client.bottom - edge {
+        return;
+    }
+    let count = SendMessageW(list, LB_GETCOUNT, 0, 0).0 as i32;
+    if count == 0 {
+        return;
+    }
+    let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0).0 as i32;
+    let next = if cursor.y < edge { top - 1 } else { top + 1 }.clamp(0, count - 1);
+    if next != top {
+        let _ = SendMessageW(list, LB_SETTOPINDEX, next as usize, 0);
+    }
+}
+
+unsafe fn clear_drag(list: HWND, boundary: Option<usize>) {
+    let _ = KillTimer(Some(list), DRAG_SCROLL_TIMER);
+    if let Some(boundary) = boundary.filter(|&value| value != NO_BOUNDARY) {
+        invalidate_list_boundary(list, boundary);
+    }
+    LIST_DRAG.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.pressed = false;
+            state.dragging = false;
+            state.source = usize::MAX;
+            state.boundary = NO_BOUNDARY;
+        }
+    });
+}
+
+/// Cancel any in-flight press/drag before the list contents change. Indices
+/// stored by the drag would otherwise resolve against the new rows.
+unsafe fn cancel_active_drag(list: HWND) {
+    let (pressed, dragging, boundary) = LIST_DRAG.with(|slot| {
+        let borrow = slot.borrow();
+        let state = borrow.as_ref();
+        (
+            state.map(|state| state.pressed).unwrap_or(false),
+            state.map(|state| state.dragging).unwrap_or(false),
+            state.map(|state| state.boundary).unwrap_or(NO_BOUNDARY),
+        )
+    });
+    if pressed || dragging {
+        clear_drag(
+            list,
+            if dragging && boundary != NO_BOUNDARY {
+                Some(boundary)
+            } else {
+                None
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn list_drag_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let old = LIST_DRAG.with(|slot| slot.borrow().as_ref().map(|state| state.old_proc));
+    let Some(old) = old else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    match msg {
+        WM_LBUTTONDOWN => {
+            // Let the list select the row first; the editor follows that
+            // selection exactly as it does for a plain click.
+            let result = call_list_proc(old, hwnd, msg, wparam, lparam);
+            let x = (lparam.0 & 0xffff) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            let index = drag_item_at(hwnd, x, y);
+            let multi = SendMessageW(hwnd, LB_GETSELCOUNT, 0, 0).0 > 1;
+            let over_scrollbar = list_over_scrollbar(hwnd, x);
+            LIST_DRAG.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.pressed =
+                        list_reorder_enabled() && !multi && index.is_some() && !over_scrollbar;
+                    state.start = POINT { x, y };
+                    state.source = index.unwrap_or(usize::MAX);
+                    state.dragging = false;
+                    state.boundary = NO_BOUNDARY;
+                }
+            });
+            result
+        }
+        WM_MOUSEMOVE => {
+            let (pressed, dragging, source, start_x, start_y) = LIST_DRAG.with(|slot| {
+                let borrow = slot.borrow();
+                let state = borrow.as_ref();
+                (
+                    state.map(|s| s.pressed).unwrap_or(false),
+                    state.map(|s| s.dragging).unwrap_or(false),
+                    state.map(|s| s.source).unwrap_or(usize::MAX),
+                    state.map(|s| s.start.x).unwrap_or(0),
+                    state.map(|s| s.start.y).unwrap_or(0),
+                )
+            });
+            if pressed && source != usize::MAX {
+                let x = (lparam.0 & 0xffff) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+                if (wparam.0 & MK_LBUTTON_MASK) == 0 {
+                    // The button was released where the list never saw WM_LBUTTONUP
+                    // (e.g. a modal owned it). Drop the stale press instead of
+                    // starting a drag on hover.
+                    cancel_active_drag(hwnd);
+                    return call_list_proc(old, hwnd, msg, wparam, lparam);
+                }
+                if !dragging && (x - start_x).abs().max((y - start_y).abs()) >= 6 {
+                    if list_over_scrollbar(hwnd, x) {
+                        cancel_active_drag(hwnd);
+                    } else if let Some((start, end)) = list_group_bounds(source) {
+                        LIST_DRAG.with(|slot| {
+                            if let Some(state) = slot.borrow_mut().as_mut() {
+                                state.dragging = true;
+                                state.group_start = start;
+                                state.group_end = end;
+                            }
+                        });
+                        let _ = SetTimer(Some(hwnd), DRAG_SCROLL_TIMER, DRAG_SCROLL_MS, None);
+                        update_drag_boundary(hwnd, y);
+                    } else {
+                        cancel_active_drag(hwnd);
+                    }
+                }
+                let now_dragging = LIST_DRAG.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .map(|state| state.dragging)
+                        .unwrap_or(false)
+                });
+                if now_dragging {
+                    update_drag_boundary(hwnd, y);
+                    return LRESULT(0);
+                }
+            }
+            call_list_proc(old, hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONUP => {
+            let was_dragging = LIST_DRAG.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|state| state.dragging)
+                    .unwrap_or(false)
+            });
+            if was_dragging {
+                let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+                update_drag_boundary(hwnd, y);
+            }
+            let (parent, source, dragging, boundary) = LIST_DRAG.with(|slot| {
+                let borrow = slot.borrow();
+                let state = borrow.as_ref();
+                (
+                    state.map(|s| s.parent).unwrap_or_default(),
+                    state.map(|s| s.source).unwrap_or(usize::MAX),
+                    state.map(|s| s.dragging).unwrap_or(false),
+                    state.map(|s| s.boundary).unwrap_or(0),
+                )
+            });
+            if dragging {
+                clear_drag(hwnd, Some(boundary));
+                let _ = ReleaseCapture();
+                if source != usize::MAX && boundary != NO_BOUNDARY && !parent.0.is_null() {
+                    let _ = PostMessageW(
+                        Some(parent),
+                        WM_APP_REORDER,
+                        WPARAM(source),
+                        LPARAM(boundary as isize),
+                    );
+                }
+                return LRESULT(0);
+            }
+            clear_drag(hwnd, None);
+            call_list_proc(old, hwnd, msg, wparam, lparam)
+        }
+        WM_KEYDOWN => {
+            let key = wparam.0 as u16;
+            if key == VK_ESCAPE.0 {
+                let dragging = LIST_DRAG.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .map(|state| state.dragging)
+                        .unwrap_or(false)
+                });
+                let pressed = LIST_DRAG.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .map(|state| state.pressed)
+                        .unwrap_or(false)
+                });
+                if pressed || dragging {
+                    cancel_active_drag(hwnd);
+                    let _ = ReleaseCapture();
+                    return LRESULT(0);
+                }
+            }
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            if ctrl && list_reorder_enabled() && (key == VK_UP.0 || key == VK_DOWN.0) {
+                if let Some(index) = single_selected_index(hwnd) {
+                    if let Some((start, end)) = list_group_bounds(index) {
+                        if let Some(boundary) = keyboard_boundary(index, key == VK_UP.0, start, end)
+                        {
+                            if begin_keyboard_move() {
+                                let parent = LIST_DRAG.with(|slot| {
+                                    slot.borrow()
+                                        .as_ref()
+                                        .map(|state| state.parent)
+                                        .unwrap_or_default()
+                                });
+                                if parent.0.is_null()
+                                    || PostMessageW(
+                                        Some(parent),
+                                        WM_APP_REORDER,
+                                        WPARAM(index),
+                                        LPARAM(boundary as isize),
+                                    )
+                                    .is_err()
+                                {
+                                    end_keyboard_move();
+                                }
+                            }
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+            call_list_proc(old, hwnd, msg, wparam, lparam)
+        }
+        WM_TIMER if wparam.0 == DRAG_SCROLL_TIMER => {
+            let dragging = LIST_DRAG.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|state| state.dragging)
+                    .unwrap_or(false)
+            });
+            if dragging {
+                drag_autoscroll(hwnd);
+                update_drag_from_cursor(hwnd);
+            } else {
+                let _ = KillTimer(Some(hwnd), DRAG_SCROLL_TIMER);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS => {
+            cancel_active_drag(hwnd);
+            call_list_proc(old, hwnd, msg, wparam, lparam)
+        }
+        WM_NCDESTROY => {
+            let _ = KillTimer(Some(hwnd), DRAG_SCROLL_TIMER);
+            LIST_DRAG.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+            LIST_ROWS_PINNED.with(|rows| rows.borrow_mut().clear());
+            LIST_REORDER_ENABLED.with(|flag| flag.set(false));
+            end_keyboard_move();
+            call_list_proc(old, hwnd, msg, wparam, lparam)
+        }
+        _ => call_list_proc(old, hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn attach_list_drag(list: HWND, parent: HWND) {
+    let old = GetWindowLongPtrW(list, GWLP_WNDPROC);
+    if old == 0 {
+        return;
+    }
+    let already = LIST_DRAG.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_some() {
+            true
+        } else {
+            *slot = Some(ListDragState {
+                old_proc: old,
+                parent,
+                pressed: false,
+                dragging: false,
+                source: usize::MAX,
+                start: POINT::default(),
+                boundary: NO_BOUNDARY,
+                group_start: 0,
+                group_end: 0,
+            });
+            false
+        }
+    });
+    if already {
+        return;
+    }
+    let previous = SetWindowLongPtrW(
+        list,
+        GWLP_WNDPROC,
+        list_drag_proc as *const () as usize as isize,
+    );
+    if previous != old {
+        LIST_DRAG.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
 }
 
 pub fn show(owner: HWND) {
@@ -3570,6 +4237,20 @@ unsafe extern "system" fn window_proc(
             });
             LRESULT(0)
         }
+        WM_APP_REORDER => {
+            end_keyboard_move();
+            let source = wparam.0;
+            let boundary = lparam.0.max(0) as usize;
+            MANAGE.with(|slot| {
+                let Ok(mut guard) = slot.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(manage) = guard.as_mut() {
+                    reorder_rows(manage, source, boundary);
+                }
+            });
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let id = wparam.0 & 0xffff;
             let notification = ((wparam.0 >> 16) & 0xffff) as u32;
@@ -4055,7 +4736,20 @@ unsafe extern "system" fn window_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_tags, preview_text};
+    use super::{
+        begin_keyboard_move, end_keyboard_move, grouped_bounds, keyboard_boundary, parse_tags,
+        preview_text, reorder_target, PhraseRow,
+    };
+
+    fn row(id: &str, pinned: bool) -> PhraseRow {
+        PhraseRow {
+            id: id.to_string(),
+            title: id.to_string(),
+            preview: String::new(),
+            category: String::new(),
+            pinned,
+        }
+    }
 
     #[test]
     fn parse_tags_trims_and_drops_empty_segments() {
@@ -4089,5 +4783,57 @@ mod tests {
         let preview = preview_text(&emoji);
         assert_eq!(preview.chars().count(), 161);
         assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn keyboard_move_slot_is_single_flight() {
+        end_keyboard_move();
+        assert!(begin_keyboard_move());
+        assert!(!begin_keyboard_move());
+        end_keyboard_move();
+        assert!(begin_keyboard_move());
+        end_keyboard_move();
+    }
+
+    #[test]
+    fn grouped_bounds_finds_contiguous_pinned_run() {
+        let flags = [false, false, true, true, true, false];
+        assert_eq!(grouped_bounds(6, 0, |index| flags[index]), (0, 1));
+        assert_eq!(grouped_bounds(6, 4, |index| flags[index]), (2, 4));
+        assert_eq!(grouped_bounds(6, 5, |index| flags[index]), (5, 5));
+    }
+
+    #[test]
+    fn keyboard_boundary_moves_one_row_and_stops_at_group_edges() {
+        // [A,B,C]: B up -> before A; C down at the edge -> no-op.
+        assert_eq!(keyboard_boundary(1, true, 0, 2), Some(0));
+        assert_eq!(keyboard_boundary(2, true, 0, 2), Some(1));
+        assert_eq!(keyboard_boundary(0, true, 0, 2), None);
+        assert_eq!(keyboard_boundary(0, false, 0, 2), Some(2));
+        assert_eq!(keyboard_boundary(1, false, 0, 2), Some(3));
+        assert_eq!(keyboard_boundary(2, false, 0, 2), None);
+    }
+
+    #[test]
+    fn reorder_target_maps_group_end_to_no_anchor() {
+        let rows = vec![
+            row("P0", true),
+            row("P1", true),
+            row("U0", false),
+            row("U1", false),
+        ];
+        // Inserting before itself or immediately after itself is a no-op.
+        assert_eq!(reorder_target(&rows, 0, 0), None);
+        assert_eq!(reorder_target(&rows, 0, 1), None);
+        // End of the pinned group is not the first unpinned row.
+        assert_eq!(reorder_target(&rows, 0, 2), Some(("P0".to_string(), None)));
+        // Clamped far drop resolves to the group end, not a cross-group anchor.
+        assert_eq!(reorder_target(&rows, 0, 99), Some(("P0".to_string(), None)));
+        assert_eq!(
+            reorder_target(&rows, 3, 2),
+            Some(("U1".to_string(), Some("U0".to_string())))
+        );
+        assert_eq!(reorder_target(&rows, 2, 3), None);
+        assert_eq!(reorder_target(&rows, 2, 4), Some(("U0".to_string(), None)));
     }
 }

@@ -41,7 +41,7 @@
 | 🏷️ **标签体系** | 单条最多 10 个标签；标签筛选、面板标签云、多标签 AND、按筛选结果批量添加/移除 |
 | ⌨️ **短语专属快捷键** | 每条短语可绑 `Ctrl+Alt+1` 这类组合，命中后直接输入；保存时校验重复与全局热键冲突 |
 | 🧩 **变量模板** | `{date}`、`{time}`、`{datetime}` 在预览中展开，插入时按当前本地时间渲染 |
-| 🗂️ **三栏管理** | 分类、短语、编辑区；回收站、恢复、置顶、未保存拦截、平滑滚动 |
+| 🗂️ **三栏管理** | 分类、短语、编辑区；回收站、恢复、置顶、拖拽/Ctrl+↑↓ 调整顺序、未保存拦截、平滑滚动 |
 | 💾 **可靠的本地数据** | JSON 存储、原子写、保留 5 份备份、30 天回收站、JSON 导入/导出（合并或替换） |
 | 🎒 **便携模式** | EXE 同目录放 `portable.txt`（或 `portable`），数据、备份、日志改写到 `data\` |
 
@@ -73,7 +73,7 @@
 
 ## 快速开始
 
-1. 到 [Releases](https://github.com/OwOfly/QuickPhrase/releases/latest) 下载 `QuickPhrase-0.1.9-win-x64.zip`，或直接下载单文件 `QuickPhrase-0.1.9-win-x64.exe`。
+1. 到 [Releases](https://github.com/OwOfly/QuickPhrase/releases/latest) 下载 `QuickPhrase-0.1.10-win-x64.zip`，或直接下载单文件 `QuickPhrase-0.1.10-win-x64.exe`。
 2. 解压到任意目录（单文件版可跳过），双击 `QuickPhrase.exe`。无需管理员权限。
 3. 托盘出现图标后，按 `Ctrl+Alt+Q` 呼出面板。
 4. 首次启动会写入几条示例短语，直接在管理窗口里改成自己的内容即可。
@@ -142,7 +142,7 @@ scripts\inject-smoke.ps1 -IsolatedDesktop   # Unicode、粘贴和同窗口焦点
 
 冒烟脚本若发现 QuickPhrase 正在运行会拒绝执行。每次运行使用独立的便携目录并保留日志，只清理本次启动的进程。输入类脚本可能更改剪贴板，请只在隔离的交互式测试桌面使用 `-IsolatedDesktop`。
 
-0.1.9 构建记录：`cargo test` 197/197，fmt / clippy 通过；本版为窗口定位修复，三家复核与回归结果见发布说明。详细记录在 [`docs/reviews/`](docs/reviews/)。
+0.1.10 构建记录：`cargo test` 202/202，fmt / clippy 通过；本版为管理列表手动排序，r1 full + r2/r3 focused 三家复核与 6 个端到端场景见发布说明。详细记录在 [`docs/reviews/`](docs/reviews/)。
 
 </details>
 
@@ -201,6 +201,6 @@ scripts/        冒烟、打包、截图脚本
 
 [MIT](LICENSE) © 2026 OwOfly
 
-发布说明与 SHA256：[RELEASE_NOTES-v0.1.9.md](RELEASE_NOTES-v0.1.9.md)
+发布说明与 SHA256：[RELEASE_NOTES-v0.1.10.md](RELEASE_NOTES-v0.1.10.md)
 
 <p align="center"><sub>如果这个工具帮到你，欢迎点个 ⭐</sub></p>
